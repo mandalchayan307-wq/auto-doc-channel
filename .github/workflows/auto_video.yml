@@ -30,8 +30,16 @@ jobs:
           FLOW_COOKIES_2: \({{ secrets.FLOW_COOKIES_2 }} FLOW_COOKIES_3:\){{ secrets.FLOW_COOKIES_3 }}
         run: |
           sed -i 's/^```python//g; s/^```//g' main.py
-          grep -q "asyncio.run" main.py || printf "\nif __name__ == '__main__':\n    import asyncio\n    asyncio.run(main())\n" >> main.py
-          python -u main.py
+          sed -i '/asyncio\.run(main())/d' main.py
+          python -c '
+          import asyncio, inspect, main
+          funcs = [obj for name, obj in inspect.getmembers(main, inspect.iscoroutinefunction)]
+          if funcs:
+              asyncio.run(funcs[-1]())
+          else:
+              syncs = [obj for name, obj in inspect.getmembers(main, inspect.isfunction) if obj.__module__ == "main"]
+              if syncs: syncs[-1]()
+          '
       - name: Save Updated Memory
         run: |
           git config user.name "BongTrace Agent"
