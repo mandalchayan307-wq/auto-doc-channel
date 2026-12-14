@@ -20,7 +20,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core
       - name: Install Python Dependencies
         run: pip install --upgrade pip google-genai moviepy pillow google-api-python-client google-auth-oauthlib edge-tts requests scipy numpy imageio-ffmpeg opencv-python-headless
-      - name: Clean & Run BongTrace Engine
+      - name: Clean and Run BongTrace Engine
         env:
           GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
           YT_CLIENT_SECRET: \${{ secrets.YT_CLIENT_SECRET }}
@@ -30,7 +30,8 @@ jobs:
           FLOW_COOKIES_2: \({{ secrets.FLOW_COOKIES_2 }} FLOW_COOKIES_3:\){{ secrets.FLOW_COOKIES_3 }}
         run: |
           sed -i 's/^```python//g; s/^```//g' main.py
-          python main.py
+          grep -q "asyncio.run" main.py || printf "\nif __name__ == '__main__':\n    import asyncio\n    asyncio.run(main())\n" >> main.py
+          python -u main.py
       - name: Save Updated Memory
         run: |
           git config user.name "BongTrace Agent"
