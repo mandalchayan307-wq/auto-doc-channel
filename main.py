@@ -1,218 +1,451 @@
-import os, json, zipfile, asyncio, requests, datetime, base64, subprocess, traceback
+```python
+#!/usr/bin/env python3
+"""
+BongTrace Automated 20-Minute Bengali Documentary Pipeline for GitHub Actions (ubuntu-latest)
+=============================================================================================
+Automatically unzips BongTrace_Viral_SEO_v2.zip and bengali-documentary-skill-v6.zip
+directly from the repository root and uses their bundled scripts/ folder:
+  - align_timing.py, sound_bed.py, splice_kinetic.py, mix_and_mux.sh, make_storyboard_html.py
+
+Required Environment Variables (GitHub Secrets):
+  - TELEGRAM_TOKEN      : Telegram Bot API token
+  - TELEGRAM_CHAT_ID    : Target Telegram chat/user ID
+  - GEMINI_API_KEY      : Google Gemini API key (google-genai SDK)
+  - YT_TOKEN            : YouTube OAuth2 token JSON (raw JSON, base64 JSON, or file path)
+
+Optional Environment Variables:
+  - MANUAL_TOPIC        : Fallback topic if no unread Telegram message is found
+  - BGM_PATH            : Optional path to a custom instrumental BGM (.mp3/.wav/.mp4)
+  - VIDEO_WIDTH         : Default 1280 (set 1920 for Full HD 1080p)
+  - VIDEO_HEIGHT        : Default 720  (set 1080 for Full HD 1080p)
+  - VIDEO_FPS           : Default 24   (set 30 for 30fps)
+  - SCENE_COUNT         : Default 60   (60 unique visuals)
+  - SCHEDULE_HOURS      : Default 2    (YouTube Private scheduled publish delay in hours)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import concurrent.futures
+import importlib.util
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import edge_tts
+import imageio_ffmpeg
+import numpy as np
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
 from google import genai
 from google.genai import types
+from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFont
-import edge_tts
-import imageio_ffmpeg
 
-os.makedirs(".agents/skills", exist_ok=True)
-os.makedirs("output/clips", exist_ok=True)
+# =============================================================================
+# LOGGING & CONFIGURATION
+# =============================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger("BongTracePipeline")
 
-FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
-TG_TOKEN = os.environ["TELEGRAM_TOKEN"]
-TG_CHAT = os.environ["TELEGRAM_CHAT_ID"]
-TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode() + TG_TOKEN
-YT_BASE = base64.b64decode("aHR0cHM6Ly95b3V0dS5iZS8=").decode()
-GH_BASE = base64.b64decode("aHR0cHM6Ly9naXRodWIuY29tLw==").decode()
-FONT_URL = base64.b64decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2dvb2dsZS9mb250cy9tYWluL29mbC9oaW5kc2lsaWd1cmkvSGluZFNpbGlndXJpLUJvbGQudHRm").decode()
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+YT_TOKEN = os.getenv("YT_TOKEN", "").strip()
 
-def send_tg(text):
-    try:
-        requests.post(f"{TG_API}/sendMessage", data={"chat_id": TG_CHAT, "text": text[:4000]})
-    except Exception as e:
-        print("TG Error:", e)
+MANUAL_TOPIC = os.getenv("MANUAL_TOPIC", "").strip()
+BGM_PATH = os.getenv("BGM_PATH", "").strip()
 
-def send_tg_photo(photo_path, caption):
-    try:
-        with open(photo_path, "rb") as img:
-            requests.post(f"{TG_API}/sendPhoto", data={"chat_id": TG_CHAT, "caption": caption[:1000]}, files={"photo": img})
-    except Exception as e:
-        print("TG Photo Error:", e)
+VIDEO_WIDTH = int(os.getenv("VIDEO_WIDTH", "1280"))
+VIDEO_HEIGHT = int(os.getenv("VIDEO_HEIGHT", "720"))
+VIDEO_FPS = int(os.getenv("VIDEO_FPS", "24"))
+SCENE_COUNT = int(os.getenv("SCENE_COUNT", "60"))
+SCHEDULE_HOURS = float(os.getenv("SCHEDULE_HOURS", "2"))
 
-def get_tg_instructions():
-    try:
-        res = requests.get(f"{TG_API}/getUpdates").json()
-        msgs = [m["message"]["text"] for m in res.get("result", []) if "message" in m and str(m["message"]["chat"]["id"]) == str(TG_CHAT) and "text" in m["message"]]
-        return msgs[-5:] if msgs else []
-    except Exception:
-        return []
+TTS_VOICE = "bn-BD-PradeepNeural"
 
-try:
-    user_notes = get_tg_instructions()
-    send_tg("🤖 বংট্রেস প্রো এজেন্ট কাজ শুরু করেছে!\n১. আপনার স্কিল ফাইল ও সক্রিয় AI মডেল চেক করা হচ্ছে...")
+BASE_DIR = Path(__file__).resolve().parent
+WORK_DIR = Path(os.getenv("WORK_DIR", str(BASE_DIR / "build_output"))).resolve()
+SKILLS_EXTRACT_DIR = WORK_DIR / "_extracted_skills"
+SCENES_DIR = WORK_DIR / "scenes"
+CLIPS_DIR = WORK_DIR / "clips"
+AUDIO_DIR = WORK_DIR / "audio"
+ARTIFACTS_DIR = WORK_DIR / "artifacts"
 
-    for f in os.listdir("."):
-        if f.endswith(".zip"):
-            with zipfile.ZipFile(f, "r") as z:
-                z.extractall(".agents/skills")
+for _d in (WORK_DIR, SKILLS_EXTRACT_DIR, SCENES_DIR, CLIPS_DIR, AUDIO_DIR, ARTIFACTS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
-    skills_text = ""
-    for root, _, files in os.walk(".agents/skills"):
-        for file in files:
-            if file.endswith((".md", ".txt")):
-                with open(os.path.join(root, file), "r", encoding="utf-8", errors="ignore") as fp:
-                    skills_text += f"\n--- {file} ---\n" + fp.read()
 
-    creds = Credentials.from_authorized_user_info(json.loads(os.environ["YT_TOKEN"]))
-    yt = build("youtube", "v3", credentials=creds)
+# =============================================================================
+# AUTO-UNZIP SKILL ARCHIVES & FFMPEG / FFPROBE DISCOVERY
+# =============================================================================
+def auto_extract_skill_zips(search_dir: Path = BASE_DIR) -> List[Path]:
+    """
+    Automatically find and extract BongTrace_Viral_SEO_v2.zip and
+    bengali-documentary-skill-v6.zip (or any skill .zip files in the repo)
+    into WORK_DIR/_extracted_skills/ so no manual unzipping is required.
+    """
+    extracted_dirs: List[Path] = []
+    zip_files = sorted(
+        p for p in search_dir.glob("*.zip")
+        if p.is_file() and not str(p.resolve()).startswith(str(WORK_DIR))
+    )
+    if not zip_files:
+        log.info("No .zip skill archives found in %s; checking existing scripts/ folders.", search_dir)
+        return extracted_dirs
 
-    past_feedback = ""
-    try:
-        ch = yt.channels().list(part="contentDetails", mine=True).execute()
-        uploads_id = ch["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
-        vids = yt.playlistItems().list(part="snippet", playlistId=uploads_id, maxResults=3).execute()
-        past_titles = [v["snippet"]["title"] for v in vids.get("items", [])]
-        past_feedback = f"Recent channel videos: {past_titles}. Improve hook, pacing, and CTR."
-    except Exception:
-        past_feedback = "New channel launch: focus on ultra-high retention hook."
-
-    used_topics = json.load(open("used_topics.json")) if os.path.exists("used_topics.json") else []
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
-
-    available_text_models = []
-    available_img_models = []
-    for m in client.models.list():
-        m_id = m.name.replace("models/", "")
-        actions = getattr(m, "supported_actions", []) or []
-        if "gemini" in m_id and "embedding" not in m_id and "vision" not in m_id and "image" not in m_id:
-            if not actions or "generateContent" in actions:
-                available_text_models.append(m_id)
-        if "imagen" in m_id:
-            available_img_models.append(m_id)
-
-    available_text_models.sort(key=lambda x: (0 if "flash" in x else (1 if "pro" in x else 2)))
-    if not available_text_models:
-        available_text_models = ["gemini-2.5-flash", "gemini-2.5-pro"]
-
-    prompt = f"""
-You are a master Bengali documentary YouTube creator. Strictly follow ALL rules in these skill files:
-{skills_text[:10000]}
-
-Channel Audit: {past_feedback}
-User Telegram Chat Guidance: {user_notes}
-Already Used Topics (NEVER repeat): {used_topics}
-
-Create a complete 20-minute Bengali documentary production plan. Return ONLY a valid JSON object with these exact keys:
-- "topic": Brand new trending Bengali documentary topic (string)
-- "yt_title": High-CTR viral Bengali YouTube title (string)
-- "yt_desc": Full SEO-optimized Bengali YouTube description with chapters and tags (string)
-- "tags": List of 15 SEO tags (array of strings)
-- "thumb_text": Short punchy 3-4 word Bengali text for thumbnail (string)
-- "thumb_prompt": Ultra-realistic dramatic thumbnail background image prompt with NO text (string)
-- "fb_post": Ready-to-copy Bengali Facebook Title, engaging Description, and Hashtags (string)
-- "script": Full 20-minute engaging Bengali documentary narration script around 2400 words (string)
-- "scene_prompts": List of 25 detailed cinematic visual prompts (array of strings)
-"""
-
-    data = None
-    last_err = ""
-    for m_name in available_text_models:
+    for zpath in zip_files:
+        target_dir = SKILLS_EXTRACT_DIR / zpath.stem
+        target_dir.mkdir(parents=True, exist_ok=True)
         try:
-            res = client.models.generate_content(
-                model=m_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json")
+            with zipfile.ZipFile(zpath, "r") as zf:
+                zf.extractall(target_dir)
+            extracted_dirs.append(target_dir)
+            log.info("Auto-extracted skill archive: %s -> %s", zpath.name, target_dir)
+        except zipfile.BadZipFile as exc:
+            log.warning("Skipping invalid zip archive %s: %s", zpath.name, exc)
+
+    # Ensure extracted shell scripts have executable permissions
+    for sh_file in SKILLS_EXTRACT_DIR.rglob("*.sh"):
+        try:
+            sh_file.chmod(sh_file.stat().st_mode | 0o111)
+        except OSError:
+            pass
+
+    return extracted_dirs
+
+
+def setup_ffmpeg_environment() -> Tuple[str, Optional[str]]:
+    """Ensure imageio_ffmpeg's ffmpeg binary is on PATH for all subprocess & skill scripts."""
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    shim_dir = WORK_DIR / "_bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_link = shim_dir / "ffmpeg"
+    if not ffmpeg_link.exists():
+        try:
+            ffmpeg_link.symlink_to(ffmpeg_exe)
+        except OSError:
+            shutil.copy2(ffmpeg_exe, ffmpeg_link)
+            ffmpeg_link.chmod(0o755)
+
+    os.environ["PATH"] = f"{shim_dir}:{os.environ.get('PATH', '')}"
+    ffprobe_exe = shutil.which("ffprobe")
+    log.info("FFmpeg binary: %s | FFprobe binary: %s", ffmpeg_exe, ffprobe_exe or "fallback-ffmpeg")
+    return ffmpeg_exe, ffprobe_exe
+
+
+def find_skill_script(filename: str) -> Optional[Path]:
+    """Locate bundled bengali-documentary-skill-v6 scripts from auto-extracted zips or repo folders."""
+    # 1. Check auto-extracted zip directories first
+    if SKILLS_EXTRACT_DIR.exists():
+        for p in SKILLS_EXTRACT_DIR.rglob(filename):
+            if p.is_file():
+                return p
+
+    # 2. Check standard unzipped repo layouts
+    candidates = [
+        BASE_DIR / "scripts" / filename,
+        BASE_DIR / "bengali-documentary" / "scripts" / filename,
+        BASE_DIR / "skills" / "bengali-documentary" / "scripts" / filename,
+        BASE_DIR / filename,
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+
+    for p in BASE_DIR.rglob(filename):
+        if p.is_file() and not str(p.resolve()).startswith(str(ARTIFACTS_DIR)):
+            return p
+    return None
+
+
+def find_font(candidates: List[str]) -> Optional[str]:
+    """Return the first existing font path from candidates."""
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def resolve_fonts() -> Dict[str, Optional[str]]:
+    """Find Serif, Mono, and Bengali TTF fonts on ubuntu-latest."""
+    serif = find_font([
+        "/usr/share/fonts/truetype/crosextra/Caladea-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf",
+    ])
+    mono = find_font([
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf",
+    ])
+    bengali = find_font([
+        str(BASE_DIR / "fonts" / "NotoSansBengali-Bold.ttf"),
+        str(BASE_DIR / "fonts" / "HindSiliguri-Bold.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSerifBengali-Bold.ttf",
+        "/usr/share/fonts/truetype/lohit-bengali/Lohit-Bengali.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+    ])
+    if not bengali:
+        try:
+            out = subprocess.check_output(
+                ["fc-list", ":lang=bn", "file"], text=True, stderr=subprocess.DEVNULL
             )
-            txt = (res.text or "").strip()
-            if "{" in txt and "}" in txt:
-                clean_json = txt[txt.find("{"):txt.rfind("}")+1]
-                data = json.loads(clean_json)
-                if data and "topic" in data and "script" in data:
+            for line in out.splitlines():
+                fpath = line.split(":")[0].strip()
+                if fpath.endswith((".ttf", ".otf")) and os.path.isfile(fpath):
+                    bengali = fpath
                     break
-        except Exception as me:
-            last_err = f"{m_name}: {str(me)}"
+        except Exception:
+            pass
+    return {"serif": serif, "mono": mono, "bengali": bengali}
+
+
+def load_font(path: Optional[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if path and os.path.isfile(path):
+        try:
+            return ImageFont.truetype(path, int(size))
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+# =============================================================================
+# 1. TELEGRAM BOT INTEGRATION
+# =============================================================================
+class TelegramNotifier:
+    def __init__(self, token: str, chat_id: str):
+        self.token = token
+        self.chat_id = str(chat_id)
+        self.enabled = bool(token and chat_id)
+        self.base_url = f"https://api.telegram.org/bot{token}" if token else ""
+
+    def send_message(self, text: str, parse_mode: Optional[str] = None) -> None:
+        if not self.enabled:
+            log.info("[Telegram Disabled] %s", text[:160])
+            return
+        max_len = 4000
+        chunks = [text[i : i + max_len] for i in range(0, len(text), max_len)] or [""]
+        for chunk in chunks:
+            payload: Dict[str, Any] = {
+                "chat_id": self.chat_id,
+                "text": chunk,
+                "disable_web_page_preview": False,
+            }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
+            for attempt in range(3):
+                try:
+                    resp = requests.post(
+                        f"{self.base_url}/sendMessage", json=payload, timeout=20
+                    )
+                    if resp.ok:
+                        break
+                    if parse_mode and resp.status_code == 400:
+                        payload.pop("parse_mode", None)
+                        continue
+                    log.warning("Telegram sendMessage status %s: %s", resp.status_code, resp.text[:200])
+                except Exception as exc:
+                    log.warning("Telegram sendMessage attempt %d failed: %s", attempt + 1, exc)
+                    time.sleep(2)
+
+    def send_photo(self, photo_path: Path, caption: str = "") -> None:
+        if not self.enabled or not photo_path.is_file():
+            return
+        safe_caption = caption[:1020]
+        for attempt in range(3):
+            try:
+                with open(photo_path, "rb") as fh:
+                    resp = requests.post(
+                        f"{self.base_url}/sendPhoto",
+                        data={"chat_id": self.chat_id, "caption": safe_caption},
+                        files={"photo": fh},
+                        timeout=45,
+                    )
+                if resp.ok:
+                    return
+                log.warning("Telegram sendPhoto status %s: %s", resp.status_code, resp.text[:200])
+            except Exception as exc:
+                log.warning("Telegram sendPhoto attempt %d failed: %s", attempt + 1, exc)
+                time.sleep(2)
+
+    def fetch_latest_instruction(self) -> Optional[str]:
+        """Read the latest instruction from TELEGRAM_CHAT_ID and acknowledge offset."""
+        if not self.enabled:
+            return None
+        try:
+            resp = requests.get(
+                f"{self.base_url}/getUpdates",
+                params={"limit": 30, "timeout": 5},
+                timeout=15,
+            )
+            if not resp.ok:
+                log.warning("Telegram getUpdates failed: %s", resp.text[:200])
+                return None
+            updates = resp.json().get("result", [])
+            if not updates:
+                return None
+
+            latest_text = None
+            max_update_id = 0
+            for upd in updates:
+                uid = int(upd.get("update_id", 0))
+                if uid > max_update_id:
+                    max_update_id = uid
+                msg = upd.get("message") or upd.get("channel_post") or {}
+                chat = msg.get("chat", {})
+                if str(chat.get("id", "")) != self.chat_id:
+                    continue
+                txt = (msg.get("text") or msg.get("caption") or "").strip()
+                if txt and not txt.startswith("/start"):
+                    latest_text = txt
+
+            if max_update_id > 0:
+                try:
+                    requests.get(
+                        f"{self.base_url}/getUpdates",
+                        params={"offset": max_update_id + 1, "limit": 1},
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
+            return latest_text
+        except Exception as exc:
+            log.warning("Telegram fetch_latest_instruction error: %s", exc)
+            return None
+
+
+# =============================================================================
+# 2. GEMINI MODEL DISCOVERY & TWO-CALL CONTENT ENGINE
+# =============================================================================
+def discover_active_gemini_models(client: genai.Client) -> Tuple[str, Optional[str]]:
+    """Query client.models.list() to dynamically pick active text and optional image models."""
+    text_candidates: List[str] = []
+    image_candidates: List[str] = []
+
+    for m in client.models.list():
+        raw_name = getattr(m, "name", "") or ""
+        short_name = raw_name.replace("models/", "")
+        actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+        actions_lower = [str(a).lower() for a in actions]
+        low = short_name.lower()
+
+        if any(skip in low for skip in ("embedding", "aqa", "bison", "gecko", "veo", "lyria", "tts", "audio")):
             continue
 
-    if not data:
-        raise RuntimeError(f"JSON generation failed on {available_text_models}. Last error: {last_err}")
+        if "imagen" in low or ("image" in low and "gemini" in low):
+            image_candidates.append(short_name)
+            continue
 
-    used_topics.append(data["topic"])
-    json.dump(used_topics, open("used_topics.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        if "gemini" in low:
+            if not actions_lower or any("generatecontent" in a for a in actions_lower):
+                text_candidates.append(short_name)
 
-    send_tg(f"📝 টপিক চূড়ান্ত হয়েছে: {data['topic']}\n২. বাংলা ভয়েসওভার, ব্যাকগ্রাউন্ড মিউজিক ও ভিজ্যুয়াল তৈরি হচ্ছে (প্রায় ১৫-২০ মিনিট লাগবে)...")
+    priority = [
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-001",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+    ]
+    selected_text = None
+    for pref in priority:
+        for cand in text_candidates:
+            if cand == pref or cand.startswith(pref + "-"):
+                selected_text = cand
+                break
+        if selected_text:
+            break
+    if not selected_text:
+        if not text_candidates:
+            raise RuntimeError("No active Gemini text generation model found via client.models.list().")
+        selected_text = text_candidates[0]
 
-    async def make_voice():
-        communicate = edge_tts.Communicate(data["script"], "bn-BD-PradeepNeural", rate="-4%")
-        await communicate.save("output/voice.mp3")
+    selected_image = None
+    for pref in ("imagen-3.0-generate-002", "imagen-3.0-generate-001", "gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"):
+        for cand in image_candidates:
+            if pref in cand:
+                selected_image = cand
+                break
+        if selected_image:
+            break
 
-    asyncio.run(make_voice())
+    log.info("Selected Gemini text model: %s | image model: %s", selected_text, selected_image or "None (fallback enabled)")
+    return selected_text, selected_image
 
-    subprocess.run([
-        FFMPEG_BIN, "-y", "-f", "lavfi", "-i", "sine=frequency=65:duration=1250",
-        "-af", "lowpass=f=180,volume=0.06,aecho=0.8:0.88:60:0.4", "output/bgm.mp3"
-    ], check=False)
 
-    img_model = available_img_models[0] if available_img_models else "imagen-3.0-generate-002"
-    visual_files = []
-    for idx, v_prompt in enumerate(data.get("scene_prompts", ["cinematic dark mystery background"] * 25)[:25]):
-        img_path = f"output/clips/img_{idx:02d}.png"
-        clip_path = f"output/clips/clip_{idx:02d}.mp4"
-        try:
-            img_res = client.models.generate_images(
-                model=img_model,
-                prompt=f"Cinematic 4k documentary still, dramatic lighting, moody atmosphere, no text: {v_prompt}",
-                config=dict(number_of_images=1, aspect_ratio="16:9")
-            )
-            img_res.generated_images[0].image.save(img_path)
-        except Exception:
-            Image.new("RGB", (1920, 1080), (15, 20, 30)).save(img_path)
-
-        zoom_dir = "zoom+0.001" if idx % 2 == 0 else "if(eq(on,1),1.15,zoom-0.001)"
-        subprocess.run([
-            FFMPEG_BIN, "-y", "-loop", "1", "-i", img_path,
-            "-vf", f"scale=1920:1080,zoompan=z='{zoom_dir}':d=300:s=1920x1080:fps=25,fade=t=in:st=0:d=0.5,fade=t=out:st=11.5:d=0.5",
-            "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip_path
-        ], check=False)
-        if os.path.exists(clip_path):
-            visual_files.append(clip_path)
-
-    with open("output/concat.txt", "w") as cf:
-        for _ in range(4):
-            for vf in visual_files:
-                cf.write(f"file '{os.path.abspath(vf)}'\n")
-
-    subprocess.run([
-        FFMPEG_BIN, "-y", "-f", "concat", "-safe", "0", "-i", "output/concat.txt",
-        "-i", "output/voice.mp3", "-i", "output/bgm.mp3",
-        "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=first:dropout_transition=3[aout]",
-        "-map", "0:v", "-map", "[aout]", "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "192k", "-shortest", "output/final_documentary.mp4"
-    ], check=False)
-
-    font_path = "output/HindSiliguri-Bold.ttf"
+def extract_json_object(raw_text: str) -> Dict[str, Any]:
+    """Safely parse JSON even if wrapped in markdown fences."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
-        r_font = requests.get(FONT_URL, timeout=15)
-        if r_font.status_code == 200:
-            open(font_path, "wb").write(r_font.content)
-    except Exception:
-        pass
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not match:
+            raise
+        return json.loads(match.group(0))
 
-    thumb_bg = "output/thumb_bg.png"
-    thumb_final = "output/thumbnail.jpg"
-    try:
-        t_res = client.models.generate_images(
-            model=img_model,
-            prompt=f"YouTube documentary thumbnail background, high contrast, dramatic lighting, NO TEXT: {data.get('thumb_prompt', '')}",
-            config=dict(number_of_images=1, aspect_ratio="16:9")
-        )
-        t_res.generated_images[0].image.save(thumb_bg)
-    except Exception:
-        Image.new("RGB", (1280, 720), (25, 10, 10)).save(thumb_bg)
 
-    im = Image.open(thumb_bg).resize((1280, 720))
-    draw = ImageDraw.Draw(im)
-    font = ImageFont.truetype(font_path, 80) if os.path.exists(font_path) else ImageFont.load_default()
-    draw.rectangle([(40, 520), (1240, 680)], fill=(0, 0, 0))
-    draw.text((70, 550), data.get("thumb_text", "রহস্য উন্মোচন"), font=font, fill=(255, 220, 0))
-    im.save(thumb_final, quality=95)
+def generate_seo_and_scenes_json(
+    client: genai.Client, model_name: str, topic: str, scene_count: int = 60
+) -> Dict[str, Any]:
+    """
+    Call 1: Generate Viral SEO Metadata, Facebook Post, Thumbnail Text/Prompt,
+    and 60 Unique Visual Scene Prompts in strict JSON following BongTrace_Viral_SEO_v2
+    and bengali-documentary-skill-v6.
+    """
+    prompt = f"""You are the Lead Producer & YouTube SEO Architect for **BongTrace** (Bengali investigative, history, geopolitics & mystery documentaries for West Bengal & Bangladesh audiences, 13+ / Not Made for Kids).
 
-    publish_at = (datetime.datetime.utcnow() + datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    yt_url = "Not uploaded"
-    if os.path.exists("output/final_documentary.mp4"):
-        body = {
-            "snippet": {
-                "title": data["yt_title"][:98],
-                "description": data["yt_desc"],
+USER TOPIC / INSTRUCTION:
+{topic}
+
+Follow these STRICT rules from BongTrace Viral SEO v2 & Bengali Documentary v6:
+1. **title**: Max 70 characters, Bengali script hook + English/Banglish keyword (format: `Bengali script hook | English or Banglish keyword`), high CTR, honest, no all-caps, no hashtags.
+2. **seo_description**: Natural Bengali script (keep under 1,350 characters so UTF-8 bytes stay well below YouTube's 5,000-byte limit).
+   - First 150 chars: strong hook + main keyword.
+   - 120-180 word documentary summary.
+   - 6 curiosity-driven Bengali Chapters starting at `00:00` up to `19:30`.
+   - Subscribe CTA for BongTrace.
+   - Exact 13+ Disclaimer: `Disclaimer: This video is an original educational documentary intended for general and mature audiences (13+), not made for kids. Based on publicly available news reports, historical archives, and documented claims. Ongoing investigations are presented neutrally as allegations, and unproven mysteries are shared strictly as claims.`
+   - End with 4 hashtags (`#BongTrace`, `#BanglaDocumentary`, + 2 topic-specific).
+3. **tags**: Array of 15 tags (total combined comma-separated length < 460 chars, each < 30 chars) covering English, Roman Banglish, Bengali script, plus `BongTrace` and `Bangla Documentary`.
+4. **hashtags**: Array of 4 hashtags (`#BongTrace`, `#BanglaDocumentary`, + 2 topic-specific).
+5. **pin_comment**: One sharp Bengali opinion question to drive comments.
+6. **facebook_post**: Engaging ready-to-publish Bengali Facebook post with hook, curiosity gap, bullet teaser, call-to-action with `[YOUTUBE_LINK]` placeholder, and 4 hashtags.
+7. **thumbnail_text_bn**: 2 to 4 powerful Bengali words for the thumbnail overlay (adds emotion/curiosity, does NOT repeat the title).
+8. **thumbnail_badge_en**: Short 2-3 word English/number badge (e.g. `TOP SECRET`, `30 YEARS HIDDEN`, `REAL OR FAKE?`).
+9. **thumbnail_prompt**: High-CTR 16:9 English visual prompt (max 3 visual elements, dramatic rim lighting, split-screen contrast or investigative clue, clean composition, text-free, no watermarks).
+10. **style_bible**: One concise paragraph locking a single cohesive visual style (color palette, lighting, documentary aesthetic) so all {scene_count} scenes feel like one film.
+11. **scenes**: EXACTLY {scene_count} unique scenes covering a 20-minute documentary arc (Act 1 Hook -> Act 2 Investigation -> Act 3 Evidence & Twists -> Act 4 Climax & Option A vs Option B Debate).
+    - NEVER repeat the same `visual_type` twice in a row. Choose from: `FULL_BLEED_CINEMATIC`, `MAP_FOCUS`, `ARCHIVAL_CLIPPING`, `EVIDENCE_CARD`, `QUOTE_SCENE`, `DATA_GRAPHIC`, `SILHOUETTE_DRAMA`, `SPLIT_SCREEN`.
+    - `camera_motion` MUST alternate across `zoom_in`, `zoom_out`, `pan_left`, `pan_right` (NEVER `none`).
+    - `kinetic_overlay`: English UPPERCASE text only (for clean DejaVuSansMono/Caladea rendering). `kind` must be one of: `date_year`, `time_badge`, `location_bar`, `stat_pop`, `quote_badge`, `caption`, `callout`, `split_cta` (use `split_cta` on scene {scene_count}!).
+    - `sfx`: One of `whoosh`, `swipe`, `pop`, `ping`, `highlight`, `tick`, `thud`, `boom`, `glitch`, `riser` (zero silent transitions).
+    - `image_prompt`: Det
