@@ -38,7 +38,7 @@ def get_tg_instructions():
 
 try:
     user_notes = get_tg_instructions()
-    send_tg("🤖 বংট্রেস প্রো এজেন্ট কাজ শুরু করেছে!\n১. আপনার স্কিল ফাইল ও টেলিগ্রাম নির্দেশনা পড়া হচ্ছে...")
+    send_tg("🤖 বংট্রেস প্রো এজেন্ট কাজ শুরু করেছে!\n১. আপনার স্কিল ফাইল ও সক্রিয় AI মডেল চেক করা হচ্ছে...")
 
     for f in os.listdir("."):
         if f.endswith(".zip"):
@@ -68,6 +68,19 @@ try:
     used_topics = json.load(open("used_topics.json")) if os.path.exists("used_topics.json") else []
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
 
+    # Auto-discover active Gemini text & image models from user's API key
+    available_text_models = []
+    available_img_models = []
+    for m in client.models.list():
+        m_id = m.name.replace("models/", "")
+        if "gemini" in m_id and "embedding" not in m_id and "vision" not in m_id:
+            available_text_models.append(m_id)
+        if "imagen" in m_id:
+            available_img_models.append(m_id)
+
+    if not available_text_models:
+        available_text_models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.8-flash"]
+
     prompt = f"""
 You are a master Bengali documentary YouTube creator. Strictly follow ALL rules in these skill files:
 {skills_text[:12000]}
@@ -82,7 +95,7 @@ Create a complete 20-minute Bengali documentary production plan. Return ONLY val
 
     res = None
     last_err = ""
-    for m_name in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
+    for m_name in available_text_models:
         try:
             res = client.models.generate_content(model=m_name, contents=prompt)
             if res and res.text:
@@ -92,7 +105,7 @@ Create a complete 20-minute Bengali documentary production plan. Return ONLY val
             continue
 
     if not res or not res.text:
-        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+        raise RuntimeError(f"Models tried {available_text_models} failed. Last error: {last_err}")
 
     raw_json = res.text.strip().removeprefix("```json").removesuffix("```").strip()
     data = json.loads(raw_json)
@@ -113,13 +126,14 @@ Create a complete 20-minute Bengali documentary production plan. Return ONLY val
         "-af", "lowpass=f=180,volume=0.06,aecho=0.8:0.88:60:0.4", "output/bgm.mp3"
     ], check=False)
 
+    img_model = available_img_models[0] if available_img_models else "imagen-3.0-generate-002"
     visual_files = []
     for idx, v_prompt in enumerate(data["scene_prompts"][:25]):
         img_path = f"output/clips/img_{idx:02d}.png"
         clip_path = f"output/clips/clip_{idx:02d}.mp4"
         try:
             img_res = client.models.generate_images(
-                model="imagen-3.0-generate-002",
+                model=img_model,
                 prompt=f"Cinematic 4k documentary still, dramatic lighting, moody atmosphere, no text: {v_prompt}",
                 config=dict(number_of_images=1, aspect_ratio="16:9")
             )
@@ -153,7 +167,7 @@ Create a complete 20-minute Bengali documentary production plan. Return ONLY val
     thumb_final = "output/thumbnail.jpg"
     try:
         t_res = client.models.generate_images(
-            model="imagen-3.0-generate-002",
+            model=img_model,
             prompt=f"YouTube documentary thumbnail background, high contrast, dramatic lighting, NO TEXT: {data['thumb_prompt']}",
             config=dict(number_of_images=1, aspect_ratio="16:9")
         )
@@ -198,3 +212,4 @@ except Exception as e:
     err_msg = traceback.format_exc()[-1500:]
     send_tg(f"⚠️ এজেন্টে একটি সমস্যা ধরা পড়েছে:\n{err_msg}")
     raise
+    
