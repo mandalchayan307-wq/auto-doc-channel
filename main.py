@@ -1,4 +1,4 @@
-```python
+
 #!/usr/bin/env python3
 # BongTrace Automated 20-Minute Bengali Documentary Pipeline for GitHub Actions (ubuntu-latest)
 # Auto-unzips BongTrace_Viral_SEO_v2.zip & bengali-documentary-skill-v6.zip from repo root.
