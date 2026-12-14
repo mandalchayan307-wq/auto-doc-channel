@@ -8,6 +8,8 @@ jobs:
   run-agent:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -16,7 +18,9 @@ jobs:
           python-version: '3.11'
       - name: Install Tools & FFmpeg
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core fonts-hind-siliguri
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core
+          sudo mkdir -p /usr/share/fonts/truetype/hind-siliguri
+          sudo curl -fsSL "https://githubusercontent.com" -o /usr/share/fonts/truetype/hind-siliguri/HindSiliguri-Bold.ttf
           pip install google-genai moviepy pillow playwright google-api-python-client google-auth-oauthlib edge-tts requests scipy numpy
           playwright install chromium
       - name: Run Autonomous AI Agent
@@ -42,4 +46,3 @@ jobs:
         with:
           name: documentary-package
           path: output/
-          
