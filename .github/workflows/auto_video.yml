@@ -35,7 +35,7 @@ jobs:
         run: |
           git config user.name "BongTrace Agent"
           git config user.email "bot@github.com"
-          git add used_topics.json
+          git add -A
           git commit -m "Update topic memory" || true
           git push || true
       - name: Upload Documentary Artifact
