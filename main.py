@@ -1,27 +1,7 @@
 ```python
 #!/usr/bin/env python3
-"""
-BongTrace Automated 20-Minute Bengali Documentary Pipeline for GitHub Actions (ubuntu-latest)
-=============================================================================================
-Automatically unzips BongTrace_Viral_SEO_v2.zip and bengali-documentary-skill-v6.zip
-directly from the repository root and uses their bundled scripts/ folder:
-  - align_timing.py, sound_bed.py, splice_kinetic.py, mix_and_mux.sh, make_storyboard_html.py
-
-Required Environment Variables (GitHub Secrets):
-  - TELEGRAM_TOKEN      : Telegram Bot API token
-  - TELEGRAM_CHAT_ID    : Target Telegram chat/user ID
-  - GEMINI_API_KEY      : Google Gemini API key (google-genai SDK)
-  - YT_TOKEN            : YouTube OAuth2 token JSON (raw JSON, base64 JSON, or file path)
-
-Optional Environment Variables:
-  - MANUAL_TOPIC        : Fallback topic if no unread Telegram message is found
-  - BGM_PATH            : Optional path to a custom instrumental BGM (.mp3/.wav/.mp4)
-  - VIDEO_WIDTH         : Default 1280 (set 1920 for Full HD 1080p)
-  - VIDEO_HEIGHT        : Default 720  (set 1080 for Full HD 1080p)
-  - VIDEO_FPS           : Default 24   (set 30 for 30fps)
-  - SCENE_COUNT         : Default 60   (60 unique visuals)
-  - SCHEDULE_HOURS      : Default 2    (YouTube Private scheduled publish delay in hours)
-"""
+# BongTrace Automated 20-Minute Bengali Documentary Pipeline for GitHub Actions (ubuntu-latest)
+# Auto-unzips BongTrace_Viral_SEO_v2.zip & bengali-documentary-skill-v6.zip from repo root.
 
 from __future__ import annotations
 
@@ -38,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import wave
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,9 +38,6 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# =============================================================================
-# LOGGING & CONFIGURATION
-# =============================================================================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -71,7 +49,6 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 YT_TOKEN = os.getenv("YT_TOKEN", "").strip()
-
 MANUAL_TOPIC = os.getenv("MANUAL_TOPIC", "").strip()
 BGM_PATH = os.getenv("BGM_PATH", "").strip()
 
@@ -80,144 +57,97 @@ VIDEO_HEIGHT = int(os.getenv("VIDEO_HEIGHT", "720"))
 VIDEO_FPS = int(os.getenv("VIDEO_FPS", "24"))
 SCENE_COUNT = int(os.getenv("SCENE_COUNT", "60"))
 SCHEDULE_HOURS = float(os.getenv("SCHEDULE_HOURS", "2"))
-
 TTS_VOICE = "bn-BD-PradeepNeural"
 
 BASE_DIR = Path(__file__).resolve().parent
 WORK_DIR = Path(os.getenv("WORK_DIR", str(BASE_DIR / "build_output"))).resolve()
-SKILLS_EXTRACT_DIR = WORK_DIR / "_extracted_skills"
+SKILLS_DIR = WORK_DIR / "_extracted_skills"
 SCENES_DIR = WORK_DIR / "scenes"
 CLIPS_DIR = WORK_DIR / "clips"
 AUDIO_DIR = WORK_DIR / "audio"
 ARTIFACTS_DIR = WORK_DIR / "artifacts"
 
-for _d in (WORK_DIR, SKILLS_EXTRACT_DIR, SCENES_DIR, CLIPS_DIR, AUDIO_DIR, ARTIFACTS_DIR):
+for _d in (WORK_DIR, SKILLS_DIR, SCENES_DIR, CLIPS_DIR, AUDIO_DIR, ARTIFACTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
-# =============================================================================
-# AUTO-UNZIP SKILL ARCHIVES & FFMPEG / FFPROBE DISCOVERY
-# =============================================================================
+# ---------- 0. AUTO-UNZIP SKILLS, FFMPEG & FONTS ----------
 def auto_extract_skill_zips(search_dir: Path = BASE_DIR) -> List[Path]:
-    """
-    Automatically find and extract BongTrace_Viral_SEO_v2.zip and
-    bengali-documentary-skill-v6.zip (or any skill .zip files in the repo)
-    into WORK_DIR/_extracted_skills/ so no manual unzipping is required.
-    """
-    extracted_dirs: List[Path] = []
-    zip_files = sorted(
-        p for p in search_dir.glob("*.zip")
-        if p.is_file() and not str(p.resolve()).startswith(str(WORK_DIR))
-    )
-    if not zip_files:
-        log.info("No .zip skill archives found in %s; checking existing scripts/ folders.", search_dir)
-        return extracted_dirs
-
-    for zpath in zip_files:
-        target_dir = SKILLS_EXTRACT_DIR / zpath.stem
-        target_dir.mkdir(parents=True, exist_ok=True)
+    extracted: List[Path] = []
+    for zpath in sorted(search_dir.glob("*.zip")):
+        if not zpath.is_file() or str(zpath.resolve()).startswith(str(WORK_DIR)):
+            continue
+        target = SKILLS_DIR / zpath.stem
+        target.mkdir(parents=True, exist_ok=True)
         try:
             with zipfile.ZipFile(zpath, "r") as zf:
-                zf.extractall(target_dir)
-            extracted_dirs.append(target_dir)
-            log.info("Auto-extracted skill archive: %s -> %s", zpath.name, target_dir)
+                zf.extractall(target)
+            extracted.append(target)
+            log.info("Auto-extracted: %s -> %s", zpath.name, target)
         except zipfile.BadZipFile as exc:
-            log.warning("Skipping invalid zip archive %s: %s", zpath.name, exc)
-
-    # Ensure extracted shell scripts have executable permissions
-    for sh_file in SKILLS_EXTRACT_DIR.rglob("*.sh"):
+            log.warning("Invalid zip %s: %s", zpath.name, exc)
+    for sh_file in SKILLS_DIR.rglob("*.sh"):
         try:
             sh_file.chmod(sh_file.stat().st_mode | 0o111)
         except OSError:
             pass
+    return extracted
 
-    return extracted_dirs
 
-
-def setup_ffmpeg_environment() -> Tuple[str, Optional[str]]:
-    """Ensure imageio_ffmpeg's ffmpeg binary is on PATH for all subprocess & skill scripts."""
+def setup_ffmpeg() -> Tuple[str, Optional[str]]:
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     shim_dir = WORK_DIR / "_bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
-
-    ffmpeg_link = shim_dir / "ffmpeg"
-    if not ffmpeg_link.exists():
+    link = shim_dir / "ffmpeg"
+    if not link.exists():
         try:
-            ffmpeg_link.symlink_to(ffmpeg_exe)
+            link.symlink_to(ffmpeg_exe)
         except OSError:
-            shutil.copy2(ffmpeg_exe, ffmpeg_link)
-            ffmpeg_link.chmod(0o755)
-
+            shutil.copy2(ffmpeg_exe, link)
+            link.chmod(0o755)
     os.environ["PATH"] = f"{shim_dir}:{os.environ.get('PATH', '')}"
     ffprobe_exe = shutil.which("ffprobe")
-    log.info("FFmpeg binary: %s | FFprobe binary: %s", ffmpeg_exe, ffprobe_exe or "fallback-ffmpeg")
+    log.info("FFmpeg: %s | FFprobe: %s", ffmpeg_exe, ffprobe_exe or "fallback")
     return ffmpeg_exe, ffprobe_exe
 
 
 def find_skill_script(filename: str) -> Optional[Path]:
-    """Locate bundled bengali-documentary-skill-v6 scripts from auto-extracted zips or repo folders."""
-    # 1. Check auto-extracted zip directories first
-    if SKILLS_EXTRACT_DIR.exists():
-        for p in SKILLS_EXTRACT_DIR.rglob(filename):
-            if p.is_file():
-                return p
-
-    # 2. Check standard unzipped repo layouts
-    candidates = [
-        BASE_DIR / "scripts" / filename,
-        BASE_DIR / "bengali-documentary" / "scripts" / filename,
-        BASE_DIR / "skills" / "bengali-documentary" / "scripts" / filename,
-        BASE_DIR / filename,
-    ]
-    for p in candidates:
-        if p.is_file():
-            return p
-
-    for p in BASE_DIR.rglob(filename):
-        if p.is_file() and not str(p.resolve()).startswith(str(ARTIFACTS_DIR)):
-            return p
-    return None
-
-
-def find_font(candidates: List[str]) -> Optional[str]:
-    """Return the first existing font path from candidates."""
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    for root in (SKILLS_DIR, BASE_DIR / "scripts", BASE_DIR):
+        if root.exists():
+            for p in root.rglob(filename):
+                if p.is_file() and not str(p.resolve()).startswith(str(ARTIFACTS_DIR)):
+                    return p
     return None
 
 
 def resolve_fonts() -> Dict[str, Optional[str]]:
-    """Find Serif, Mono, and Bengali TTF fonts on ubuntu-latest."""
-    serif = find_font([
+    def _pick(paths: List[str]) -> Optional[str]:
+        return next((p for p in paths if os.path.isfile(p)), None)
+
+    serif = _pick([
         "/usr/share/fonts/truetype/crosextra/Caladea-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf",
     ])
-    mono = find_font([
+    mono = _pick([
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf",
     ])
-    bengali = find_font([
+    bengali = _pick([
         str(BASE_DIR / "fonts" / "NotoSansBengali-Bold.ttf"),
-        str(BASE_DIR / "fonts" / "HindSiliguri-Bold.ttf"),
         "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSerifBengali-Bold.ttf",
-        "/usr/share/fonts/truetype/lohit-bengali/Lohit-Bengali.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
     ])
     if not bengali:
         try:
-            out = subprocess.check_output(
-                ["fc-list", ":lang=bn", "file"], text=True, stderr=subprocess.DEVNULL
-            )
+            out = subprocess.check_output(["fc-list", ":lang=bn", "file"], text=True, stderr=subprocess.DEVNULL)
             for line in out.splitlines():
-                fpath = line.split(":")[0].strip()
-                if fpath.endswith((".ttf", ".otf")) and os.path.isfile(fpath):
-                    bengali = fpath
+                fp = line.split(":")[0].strip()
+                if fp.endswith((".ttf", ".otf")) and os.path.isfile(fp):
+                    bengali = fp
                     break
         except Exception:
             pass
@@ -233,219 +163,268 @@ def load_font(path: Optional[str], size: int) -> ImageFont.FreeTypeFont | ImageF
     return ImageFont.load_default()
 
 
-# =============================================================================
-# 1. TELEGRAM BOT INTEGRATION
-# =============================================================================
-class TelegramNotifier:
+# ---------- 1. TELEGRAM BOT ----------
+class TelegramBot:
     def __init__(self, token: str, chat_id: str):
-        self.token = token
         self.chat_id = str(chat_id)
         self.enabled = bool(token and chat_id)
-        self.base_url = f"https://api.telegram.org/bot{token}" if token else ""
+        self.base = f"https://api.telegram.org/bot{token}" if token else ""
 
-    def send_message(self, text: str, parse_mode: Optional[str] = None) -> None:
+    def send(self, text: str) -> None:
         if not self.enabled:
-            log.info("[Telegram Disabled] %s", text[:160])
+            log.info("[TG] %s", text[:160])
             return
-        max_len = 4000
-        chunks = [text[i : i + max_len] for i in range(0, len(text), max_len)] or [""]
-        for chunk in chunks:
-            payload: Dict[str, Any] = {
-                "chat_id": self.chat_id,
-                "text": chunk,
-                "disable_web_page_preview": False,
-            }
-            if parse_mode:
-                payload["parse_mode"] = parse_mode
-            for attempt in range(3):
+        for i in range(0, max(1, len(text)), 4000):
+            chunk = text[i : i + 4000]
+            for _ in range(3):
                 try:
-                    resp = requests.post(
-                        f"{self.base_url}/sendMessage", json=payload, timeout=20
-                    )
-                    if resp.ok:
+                    r = requests.post(f"{self.base}/sendMessage", json={"chat_id": self.chat_id, "text": chunk}, timeout=20)
+                    if r.ok:
                         break
-                    if parse_mode and resp.status_code == 400:
-                        payload.pop("parse_mode", None)
-                        continue
-                    log.warning("Telegram sendMessage status %s: %s", resp.status_code, resp.text[:200])
                 except Exception as exc:
-                    log.warning("Telegram sendMessage attempt %d failed: %s", attempt + 1, exc)
+                    log.warning("TG send error: %s", exc)
                     time.sleep(2)
 
-    def send_photo(self, photo_path: Path, caption: str = "") -> None:
-        if not self.enabled or not photo_path.is_file():
+    def send_photo(self, path: Path, caption: str = "") -> None:
+        if not self.enabled or not path.is_file():
             return
-        safe_caption = caption[:1020]
-        for attempt in range(3):
+        for _ in range(3):
             try:
-                with open(photo_path, "rb") as fh:
-                    resp = requests.post(
-                        f"{self.base_url}/sendPhoto",
-                        data={"chat_id": self.chat_id, "caption": safe_caption},
+                with open(path, "rb") as fh:
+                    r = requests.post(
+                        f"{self.base}/sendPhoto",
+                        data={"chat_id": self.chat_id, "caption": caption[:1020]},
                         files={"photo": fh},
                         timeout=45,
                     )
-                if resp.ok:
+                if r.ok:
                     return
-                log.warning("Telegram sendPhoto status %s: %s", resp.status_code, resp.text[:200])
             except Exception as exc:
-                log.warning("Telegram sendPhoto attempt %d failed: %s", attempt + 1, exc)
+                log.warning("TG photo error: %s", exc)
                 time.sleep(2)
 
-    def fetch_latest_instruction(self) -> Optional[str]:
-        """Read the latest instruction from TELEGRAM_CHAT_ID and acknowledge offset."""
+    def fetch_instruction(self) -> Optional[str]:
         if not self.enabled:
             return None
         try:
-            resp = requests.get(
-                f"{self.base_url}/getUpdates",
-                params={"limit": 30, "timeout": 5},
-                timeout=15,
-            )
-            if not resp.ok:
-                log.warning("Telegram getUpdates failed: %s", resp.text[:200])
+            r = requests.get(f"{self.base}/getUpdates", params={"limit": 30, "timeout": 5}, timeout=15)
+            if not r.ok:
                 return None
-            updates = resp.json().get("result", [])
-            if not updates:
-                return None
-
-            latest_text = None
-            max_update_id = 0
+            updates = r.json().get("result", [])
+            latest, max_id = None, 0
             for upd in updates:
                 uid = int(upd.get("update_id", 0))
-                if uid > max_update_id:
-                    max_update_id = uid
+                max_id = max(max_id, uid)
                 msg = upd.get("message") or upd.get("channel_post") or {}
-                chat = msg.get("chat", {})
-                if str(chat.get("id", "")) != self.chat_id:
+                if str(msg.get("chat", {}).get("id", "")) != self.chat_id:
                     continue
                 txt = (msg.get("text") or msg.get("caption") or "").strip()
                 if txt and not txt.startswith("/start"):
-                    latest_text = txt
-
-            if max_update_id > 0:
-                try:
-                    requests.get(
-                        f"{self.base_url}/getUpdates",
-                        params={"offset": max_update_id + 1, "limit": 1},
-                        timeout=10,
-                    )
-                except Exception:
-                    pass
-            return latest_text
+                    latest = txt
+            if max_id > 0:
+                requests.get(f"{self.base}/getUpdates", params={"offset": max_id + 1, "limit": 1}, timeout=10)
+            return latest
         except Exception as exc:
-            log.warning("Telegram fetch_latest_instruction error: %s", exc)
+            log.warning("TG fetch error: %s", exc)
             return None
 
 
-# =============================================================================
-# 2. GEMINI MODEL DISCOVERY & TWO-CALL CONTENT ENGINE
-# =============================================================================
-def discover_active_gemini_models(client: genai.Client) -> Tuple[str, Optional[str]]:
-    """Query client.models.list() to dynamically pick active text and optional image models."""
-    text_candidates: List[str] = []
-    image_candidates: List[str] = []
-
+# ---------- 2. GEMINI MODEL DISCOVERY & TWO-CALL CONTENT ----------
+def discover_gemini_models(client: genai.Client) -> Tuple[str, Optional[str]]:
+    text_cands: List[str] = []
+    img_cands: List[str] = []
     for m in client.models.list():
-        raw_name = getattr(m, "name", "") or ""
-        short_name = raw_name.replace("models/", "")
-        actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-        actions_lower = [str(a).lower() for a in actions]
-        low = short_name.lower()
-
-        if any(skip in low for skip in ("embedding", "aqa", "bison", "gecko", "veo", "lyria", "tts", "audio")):
+        name = (getattr(m, "name", "") or "").replace("models/", "")
+        low = name.lower()
+        actions = [str(a).lower() for a in (getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or [])]
+        if any(x in low for x in ("embedding", "aqa", "bison", "gecko", "veo", "lyria", "tts", "audio")):
             continue
-
         if "imagen" in low or ("image" in low and "gemini" in low):
-            image_candidates.append(short_name)
-            continue
+            img_cands.append(name)
+        elif "gemini" in low and (not actions or any("generatecontent" in a for a in actions)):
+            text_cands.append(name)
 
-        if "gemini" in low:
-            if not actions_lower or any("generatecontent" in a for a in actions_lower):
-                text_candidates.append(short_name)
-
-    priority = [
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-001",
-        "gemini-1.5-pro",
-        "gemini-1.5-flash",
-    ]
-    selected_text = None
-    for pref in priority:
-        for cand in text_candidates:
-            if cand == pref or cand.startswith(pref + "-"):
-                selected_text = cand
-                break
-        if selected_text:
+    text_model = None
+    for pref in ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"):
+        text_model = next((c for c in text_cands if c == pref or c.startswith(pref + "-")), None)
+        if text_model:
             break
-    if not selected_text:
-        if not text_candidates:
-            raise RuntimeError("No active Gemini text generation model found via client.models.list().")
-        selected_text = text_candidates[0]
+    if not text_model:
+        if not text_cands:
+            raise RuntimeError("No active Gemini text model found via client.models.list().")
+        text_model = text_cands[0]
 
-    selected_image = None
+    img_model = None
     for pref in ("imagen-3.0-generate-002", "imagen-3.0-generate-001", "gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"):
-        for cand in image_candidates:
-            if pref in cand:
-                selected_image = cand
-                break
-        if selected_image:
+        img_model = next((c for c in img_cands if pref in c), None)
+        if img_model:
             break
 
-    log.info("Selected Gemini text model: %s | image model: %s", selected_text, selected_image or "None (fallback enabled)")
-    return selected_text, selected_image
+    log.info("Active Gemini text: %s | image: %s", text_model, img_model or "fallback")
+    return text_model, img_model
 
 
-def extract_json_object(raw_text: str) -> Dict[str, Any]:
-    """Safely parse JSON even if wrapped in markdown fences."""
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+def parse_json_safe(raw: str) -> Dict[str, Any]:
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
     try:
-        return json.loads(cleaned)
+        return json.loads(s)
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-        if not match:
+        m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+        if not m:
             raise
-        return json.loads(match.group(0))
+        return json.loads(m.group(0))
 
 
-def generate_seo_and_scenes_json(
-    client: genai.Client, model_name: str, topic: str, scene_count: int = 60
-) -> Dict[str, Any]:
-    """
-    Call 1: Generate Viral SEO Metadata, Facebook Post, Thumbnail Text/Prompt,
-    and 60 Unique Visual Scene Prompts in strict JSON following BongTrace_Viral_SEO_v2
-    and bengali-documentary-skill-v6.
-    """
-    prompt = f"""You are the Lead Producer & YouTube SEO Architect for **BongTrace** (Bengali investigative, history, geopolitics & mystery documentaries for West Bengal & Bangladesh audiences, 13+ / Not Made for Kids).
+def generate_seo_and_scenes(client: genai.Client, model: str, topic: str, count: int = 60) -> Dict[str, Any]:
+    prompt_lines = [
+        "You are Lead Producer & YouTube SEO Architect for BongTrace (Bengali investigative, history, geopolitics & mystery documentaries for West Bengal & Bangladesh audiences, 13+ / Not Made for Kids).",
+        f"TOPIC: {topic}",
+        "Follow BongTrace Viral SEO v2 & Bengali Documentary v6 rules:",
+        "1. title: <=70 chars, Bengali script hook | English or Banglish keyword, high CTR, no hashtags, no all-caps.",
+        "2. seo_description: Natural Bengali script (<=1350 chars so UTF-8 bytes stay under YouTube 5000-byte limit), hook in first 150 chars, 120-180 word summary, 6 Bengali Chapters from 00:00 to 19:30, Subscribe CTA for BongTrace, exact 13+ disclaimer ('Disclaimer: This video is an original educational documentary intended for general and mature audiences (13+), not made for kids. Based on publicly available news reports, historical archives, and documented claims. Ongoing investigations are presented neutrally as allegations, and unproven mysteries are shared strictly as claims.'), and 4 hashtags (#BongTrace, #BanglaDocumentary, + 2 topic hashtags).",
+        "3. tags: Array of 15 tags (<460 chars total, each <30 chars) covering English, Roman Banglish, Bengali script, BongTrace, Bangla Documentary.",
+        "4. hashtags: Array of 4 hashtags.",
+        "5. pin_comment: One sharp Bengali opinion question.",
+        "6. facebook_post: Engaging Bengali Facebook post with hook, curiosity gap, [YOUTUBE_LINK] placeholder, and 4 hashtags.",
+        "7. thumbnail_text_bn: 2-4 powerful Bengali words for thumbnail (adds emotion, does not repeat title).",
+        "8. thumbnail_badge_en: 2-3 word English/number badge (e.g. TOP SECRET, 30 YEARS HIDDEN).",
+        "9. thumbnail_prompt: 16:9 high-CTR English visual prompt (max 3 elements, dramatic rim lighting, text-free, no watermark).",
+        f"10. style_bible: One cohesive visual style lock for all {count} scenes.",
+        f"11. scenes: EXACTLY {count} unique scenes. Never repeat same visual_type twice in a row (FULL_BLEED_CINEMATIC, MAP_FOCUS, ARCHIVAL_CLIPPING, EVIDENCE_CARD, QUOTE_SCENE, DATA_GRAPHIC, SILHOUETTE_DRAMA, SPLIT_SCREEN). camera_motion alternates zoom_in, zoom_out, pan_left, pan_right (never none). kinetic_overlay uses English UPPERCASE text with kind in [date_year, time_badge, location_bar, stat_pop, quote_badge, caption, callout, split_cta] (use split_cta on final scene). sfx in [whoosh, swipe, pop, ping, highlight, tick, thud, boom, glitch, riser]. image_prompt is detailed 16:9 English, text-free, no watermark.",
+        "Return ONLY valid JSON with keys: title, seo_description, tags, hashtags, pin_comment, facebook_post, thumbnail_text_bn, thumbnail_badge_en, thumbnail_prompt, style_bible, narrative_structure, scenes (list of {scene_id, visual_type, image_prompt, camera_motion, film_burn, sfx, kinetic_overlay: {kind, top, main, sub, speaker, highlight, left, right}}).",
+    ]
+    resp = client.models.generate_content(
+        model=model,
+        contents="\n".join(prompt_lines),
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.75, max_output_tokens=16384),
+    )
+    data = parse_json_safe(resp.text or "{}")
+    scenes = data.get("scenes", [])
+    motions = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
+    vtypes = ["FULL_BLEED_CINEMATIC", "MAP_FOCUS", "ARCHIVAL_CLIPPING", "EVIDENCE_CARD", "QUOTE_SCENE", "DATA_GRAPHIC", "SILHOUETTE_DRAMA", "SPLIT_SCREEN"]
+    sfxs = ["whoosh", "swipe", "pop", "ping", "highlight", "tick", "thud"]
 
-USER TOPIC / INSTRUCTION:
-{topic}
+    if len(scenes) < count:
+        base_len = max(1, len(scenes))
+        for idx in range(len(scenes), count):
+            ref = scenes[idx % base_len] if scenes else {}
+            scenes.append({
+                "scene_id": idx + 1,
+                "visual_type": vtypes[idx % len(vtypes)],
+                "image_prompt": f"{ref.get('image_prompt', topic)}, dramatic documentary angle #{idx + 1}, text-free, no watermark",
+                "camera_motion": motions[idx % len(motions)],
+                "film_burn": (idx % 10 == 0),
+                "sfx": sfxs[idx % len(sfxs)],
+                "kinetic_overlay": {
+                    "kind": "split_cta" if idx == count - 1 else "caption",
+                    "main": f"CHAPTER {idx // 10 + 1} CLUE",
+                    "left": "FACT ?",
+                    "right": "MYSTERY ?",
+                    "sub": "COMMENT BELOW",
+                },
+            })
+    scenes = scenes[:count]
+    for i, sc in enumerate(scenes):
+        sc["scene_id"] = i + 1
+        if sc.get("camera_motion") not in motions:
+            sc["camera_motion"] = motions[i % len(motions)]
+        if i > 0 and sc.get("visual_type") == scenes[i - 1].get("visual_type"):
+            sc["visual_type"] = vtypes[(i + 1) % len(vtypes)]
+        sc["sfx"] = sc.get("sfx") or sfxs[i % len(sfxs)]
+    data["scenes"] = scenes
+    return data
 
-Follow these STRICT rules from BongTrace Viral SEO v2 & Bengali Documentary v6:
-1. **title**: Max 70 characters, Bengali script hook + English/Banglish keyword (format: `Bengali script hook | English or Banglish keyword`), high CTR, honest, no all-caps, no hashtags.
-2. **seo_description**: Natural Bengali script (keep under 1,350 characters so UTF-8 bytes stay well below YouTube's 5,000-byte limit).
-   - First 150 chars: strong hook + main keyword.
-   - 120-180 word documentary summary.
-   - 6 curiosity-driven Bengali Chapters starting at `00:00` up to `19:30`.
-   - Subscribe CTA for BongTrace.
-   - Exact 13+ Disclaimer: `Disclaimer: This video is an original educational documentary intended for general and mature audiences (13+), not made for kids. Based on publicly available news reports, historical archives, and documented claims. Ongoing investigations are presented neutrally as allegations, and unproven mysteries are shared strictly as claims.`
-   - End with 4 hashtags (`#BongTrace`, `#BanglaDocumentary`, + 2 topic-specific).
-3. **tags**: Array of 15 tags (total combined comma-separated length < 460 chars, each < 30 chars) covering English, Roman Banglish, Bengali script, plus `BongTrace` and `Bangla Documentary`.
-4. **hashtags**: Array of 4 hashtags (`#BongTrace`, `#BanglaDocumentary`, + 2 topic-specific).
-5. **pin_comment**: One sharp Bengali opinion question to drive comments.
-6. **facebook_post**: Engaging ready-to-publish Bengali Facebook post with hook, curiosity gap, bullet teaser, call-to-action with `[YOUTUBE_LINK]` placeholder, and 4 hashtags.
-7. **thumbnail_text_bn**: 2 to 4 powerful Bengali words for the thumbnail overlay (adds emotion/curiosity, does NOT repeat the title).
-8. **thumbnail_badge_en**: Short 2-3 word English/number badge (e.g. `TOP SECRET`, `30 YEARS HIDDEN`, `REAL OR FAKE?`).
-9. **thumbnail_prompt**: High-CTR 16:9 English visual prompt (max 3 visual elements, dramatic rim lighting, split-screen contrast or investigative clue, clean composition, text-free, no watermarks).
-10. **style_bible**: One concise paragraph locking a single cohesive visual style (color palette, lighting, documentary aesthetic) so all {scene_count} scenes feel like one film.
-11. **scenes**: EXACTLY {scene_count} unique scenes covering a 20-minute documentary arc (Act 1 Hook -> Act 2 Investigation -> Act 3 Evidence & Twists -> Act 4 Climax & Option A vs Option B Debate).
-    - NEVER repeat the same `visual_type` twice in a row. Choose from: `FULL_BLEED_CINEMATIC`, `MAP_FOCUS`, `ARCHIVAL_CLIPPING`, `EVIDENCE_CARD`, `QUOTE_SCENE`, `DATA_GRAPHIC`, `SILHOUETTE_DRAMA`, `SPLIT_SCREEN`.
-    - `camera_motion` MUST alternate across `zoom_in`, `zoom_out`, `pan_left`, `pan_right` (NEVER `none`).
-    - `kinetic_overlay`: English UPPERCASE text only (for clean DejaVuSansMono/Caladea rendering). `kind` must be one of: `date_year`, `time_badge`, `location_bar`, `stat_pop`, `quote_badge`, `caption`, `callout`, `split_cta` (use `split_cta` on scene {scene_count}!).
-    - `sfx`: One of `whoosh`, `swipe`, `pop`, `ping`, `highlight`, `tick`, `thud`, `boom`, `glitch`, `riser` (zero silent transitions).
-    - `image_prompt`: Det
+
+def clean_script(text: str) -> str:
+    text = re.sub(r"\[[^\]]*\]", " ", text)
+    text = re.sub(r"\(\d{1,2}:\d{2}[^\)]*\)", " ", text)
+    text = re.sub(r"[#*_`~>]", "", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def generate_20min_script(client: genai.Client, model: str, topic: str, meta: Dict[str, Any]) -> str:
+    beats = "; ".join(f"S{s['scene_id']}: {s.get('kinetic_overlay', {}).get('main', '')}" for s in meta.get("scenes", [])[::4])
+    base_rules = "\n".join([
+        "You are a master Bengali documentary scriptwriter for BongTrace (West Bengal & Bangladesh audiences).",
+        "Write a gripping 20-MINUTE spoken Bengali voiceover script (~2,700 words total).",
+        "RULES:",
+        "1. ZERO intros, ZERO greetings (never say নমস্কার বন্ধুরা). Start at 0:00s with an instant hook.",
+        "2. PURE spoken Bengali paragraphs only for Edge-TTS (bn-BD-PradeepNeural). ZERO timestamps, ZERO headings, ZERO markdown, ZERO brackets.",
+        "3. MANDATORY TTS PRONUNCIATION: Write ALL years, dates, and numbers in spoken Bengali words (e.g. উনিশশো পঁয়তাল্লিশ, তেরো হাজার কোটি). Use full vowel verb endings (জানালো, বললো, হলো).",
+        "4. Add curiosity loops every 40-50 seconds, 2-3 short witness micro-dialogues, lakh/crore units, neutral framing for unproven claims, and end with an Option A vs Option B comment question.",
+        f"TOPIC: {topic}",
+        f"TITLE: {meta.get('title', topic)}",
+        f"KEY BEATS: {beats}",
+    ])
+    r1 = client.models.generate_content(
+        model=model,
+        contents=base_rules + "\n\nWrite PART 1 (~1,400 Bengali words) ending on a strong mid-video cliffhanger.",
+        config=types.GenerateContentConfig(temperature=0.75, max_output_tokens=8192),
+    )
+    p1 = clean_script(r1.text or "")
+    r2 = client.models.generate_content(
+        model=model,
+        contents=base_rules + "\n\nContinue seamlessly into PART 2 (~1,400 Bengali words) with NO repetition, building to the twist and final Option A vs Option B question.\nLAST PART OF PART 1:\n" + p1[-1200:],
+        config=types.GenerateContentConfig(temperature=0.75, max_output_tokens=8192),
+    )
+    p2 = clean_script(r2.text or "")
+    full = (p1 + "\n\n" + p2).strip()
+    log.info("Generated Bengali script: %d words", len(full.split()))
+    return full
+
+
+# ---------- 3. EDGE-TTS, FFPROBE & ALIGN_TIMING ----------
+def split_chunks(text: str, max_chars: int = 2400) -> List[str]:
+    sents = re.split(r"(?<=[।?!\n])\s+", text.strip())
+    out, cur = [], ""
+    for s in sents:
+        if not s.strip():
+            continue
+        if len(cur) + len(s) + 1 <= max_chars:
+            cur = (cur + " " + s).strip()
+        else:
+            if cur:
+                out.append(cur)
+            cur = s.strip()
+    if cur:
+        out.append(cur)
+    return out
+
+
+async def synthesize_voice(script: str, ffmpeg_exe: str) -> Path:
+    chunks = split_chunks(script)
+    files: List[Path] = []
+    for idx, ch in enumerate(chunks):
+        mp3 = AUDIO_DIR / f"vo_{idx:03d}.mp3"
+        for attempt in range(4):
+            try:
+                await edge_tts.Communicate(ch, voice=TTS_VOICE).save(str(mp3))
+                if mp3.is_file() and mp3.stat().st_size > 1000:
+                    break
+            except Exception as exc:
+                log.warning("TTS retry %d for chunk %d: %s", attempt + 1, idx, exc)
+                await asyncio.sleep(2 * (attempt + 1))
+        if not mp3.is_file() or mp3.stat().st_size <= 1000:
+            raise RuntimeError(f"edge-tts failed on chunk {idx}")
+        files.append(mp3)
+
+    lst = AUDIO_DIR / "vo_list.txt"
+    lst.write_text("\n".join(f"file '{f.as_posix()}'" for f in files) + "\n", encoding="utf-8")
+    raw_wav = AUDIO_DIR / "voiceover_raw.wav"
+    subprocess.run(
+        [ffmpeg_exe, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(raw_wav)],
+        check=True,
+    )
+    return raw_wav
+
+
+def measure_duration(audio_path: Path, ffmpeg_exe: str, ffprobe_exe: Optional[str]) -> float:
+    if ffprobe_exe:
+        out = subprocess.check_output(
+            [ffprobe_exe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)],
+            text=True,
+        ).strip()
+        return float(out)
+    res = subprocess.run([ffmpeg_exe, "-i", str(audio_path), "-f", "null", "-"], capture_output=True, text=True)
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
+    
