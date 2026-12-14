@@ -16,11 +16,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install Tools & FFmpeg
+      - name: Install Dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core fonts-lohit-bengali
-          pip install google-genai moviepy pillow playwright google-api-python-client google-auth-oauthlib edge-tts requests scipy numpy
-          playwright install chromium
+          pip install --upgrade pip
+          pip install google-genai moviepy pillow google-api-python-client google-auth-oauthlib edge-tts requests imageio-ffmpeg
       - name: Run Autonomous AI Agent
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -44,3 +43,4 @@ jobs:
         with:
           name: documentary-package
           path: output/
+          
