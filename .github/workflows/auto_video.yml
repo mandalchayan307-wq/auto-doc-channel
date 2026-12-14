@@ -28,16 +28,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install System Dependencies (FFmpeg, FFprobe & Bengali/Serif Fonts)
+      - name: Install System Dependencies (FFmpeg & Bengali Fonts)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ffmpeg \
-            fonts-noto-core \
-            fonts-lohit-bengali \
-            fonts-dejavu-core \
-            fonts-crosextra-caladea \
-            libraqm-dev
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-core
           fc-cache -f
 
       - name: Install Python Dependencies
@@ -78,3 +72,4 @@ jobs:
           path: build_output/artifacts/
           retention-days: 7
           if-no-files-found: warn
+          
