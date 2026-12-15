@@ -462,9 +462,20 @@ def discover_gemini_models(client: genai.Client) -> Tuple[List[str], List[str], 
                 ordered.append(c)
         return ordered
 
-    ordered_text = _order(text_cands, ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"])
+    ordered_text = _order(
+        text_cands,
+        [
+            "gemini-3.8-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+        ],
+    )
     ordered_tts = _order(tts_cands, ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"])
-    for fallback_tts in ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts", "gemini-2.5-flash"):
+    for fallback_tts in ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"):
         if fallback_tts not in ordered_tts:
             ordered_tts.append(fallback_tts)
     ordered_img = _order(img_cands, ["imagen-3.0-generate-002", "imagen-4.0-fast-generate-001", "gemini-2.5-flash-image"])
@@ -501,18 +512,28 @@ def call_gemini_with_fallback(
     client: genai.Client, models: List[str], prompt: str, config: types.GenerateContentConfig
 ) -> str:
     last_err: Optional[Exception] = None
-    for m in models:
-        for attempt in range(2):
-            try:
-                resp = client.models.generate_content(model=m, contents=prompt, config=config)
-                txt = (resp.text or "").strip()
-                if txt:
-                    return txt
-            except Exception as exc:
-                last_err = exc
-                log.warning("Gemini model %s failed (attempt %d): %s", m, attempt + 1, exc)
-                time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"All Gemini text models failed: {last_err}")
+    dead_models: List[str] = []
+    try:
+        for m in list(models):
+            for attempt in range(2):
+                try:
+                    resp = client.models.generate_content(model=m, contents=prompt, config=config)
+                    txt = (resp.text or "").strip()
+                    if txt:
+                        return txt
+                except Exception as exc:
+                    last_err = exc
+                    err_s = str(exc)
+                    log.warning("Gemini model %s failed (attempt %d): %s", m, attempt + 1, err_s[:220])
+                    if "404" in err_s or "NOT_FOUND" in err_s:
+                        dead_models.append(m)
+                        break
+                    time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"All Gemini text models failed: {last_err}")
+    finally:
+        for dm in dead_models:
+            if dm in models and len(models) > 1:
+                models.remove(dm)
 
 
 # ---------- 5. REAL-TIME TRENDING DISCOVERY (GOOGLE SEARCH GROUNDING) ----------
@@ -805,7 +826,7 @@ def generate_bengali_script(
         beats = "; ".join(f"S{s['scene_id']}:{s['kinetic_overlay']['main']}" for s in scenes)
         script = clean_script(call_gemini_with_fallback(
             client, text_models,
-            base_rules + f"\nBEATS: {beats}\n\nWrite a gripping 2-MINUTE (~300 Bengali words) documentary preview script: instant hook -> core mystery & evidence -> dramatic twist -> sharp Option A vs Option B comment question.",
+            base_rules + f"\nBEATS: {beats}\n\nWrite a gripping 2-MINUTE (~330 Bengali words) documentary preview script: instant hook -> core mystery & evidence -> dramatic twist -> sharp Option A vs Option B comment question.",
             cfg,
         ))
         log.info("Generated 2-min test Bengali script: %d words", len(script.split()))
@@ -920,8 +941,10 @@ def synthesize_charon_voice(
                             break
                 except Exception as exc:
                     last_err = exc
-                    log.warning("Charon TTS (%s, chunk %d/%d, attempt %d) failed: %s", model, idx + 1, len(chunks), attempt + 1, exc)
                     err_s = str(exc)
+                    log.warning("Charon TTS (%s, chunk %d/%d, attempt %d) failed: %s", model, idx + 1, len(chunks), attempt + 1, err_s[:260])
+                    if "404" in err_s or "NOT_FOUND" in err_s or "400" in err_s or "INVALID_ARGUMENT" in err_s:
+                        break
                     if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
                         time.sleep(15 * (attempt + 1))
                     else:
@@ -2166,7 +2189,10 @@ def main() -> None:
             f"📌 নির্দেশনা: {directive if directive else 'Google Search Grounded Trending Discovery'}"
         )
 
-        client = genai.Client(api_key=GEMINI_API_KEY)
+        client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         text_models, tts_models, img_models = discover_gemini_models(client)
         used_entries = load_used_topics()
         rss_headlines = fetch_trending_rss()
