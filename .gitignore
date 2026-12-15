@@ -1,0 +1,11 @@
+output/
+build_output/
+_extracted_skills/
+__pycache__/
+*.pyc
+*.pyo
+*.wav
+*.mp3
+*.mp4
+!bengali-documentary-skill-v6.zip
+!BongTrace_Viral_SEO_v2.zip
