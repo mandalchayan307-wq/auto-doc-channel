@@ -513,27 +513,43 @@ def call_gemini_with_fallback(
 ) -> str:
     last_err: Optional[Exception] = None
     dead_models: List[str] = []
+    succeeded_model: Optional[str] = None
     try:
         for m in list(models):
-            for attempt in range(2):
-                try:
-                    resp = client.models.generate_content(model=m, contents=prompt, config=config)
-                    txt = (resp.text or "").strip()
-                    if txt:
-                        return txt
-                except Exception as exc:
-                    last_err = exc
-                    err_s = str(exc)
-                    log.warning("Gemini model %s failed (attempt %d): %s", m, attempt + 1, err_s[:220])
-                    if "404" in err_s or "NOT_FOUND" in err_s:
-                        dead_models.append(m)
-                        break
-                    time.sleep(2 * (attempt + 1))
+            try:
+                resp = client.models.generate_content(model=m, contents=prompt, config=config)
+                txt = (resp.text or "").strip()
+                if txt:
+                    succeeded_model = m
+                    return txt
+            except Exception as exc:
+                last_err = exc
+                err_s = str(exc)
+                log.warning("Gemini model %s failed: %s", m, err_s[:220])
+                if "404" in err_s or "NOT_FOUND" in err_s:
+                    dead_models.append(m)
+        # Second pass only across non-404 models if first pass failed
+        for m in list(models):
+            if m in dead_models:
+                continue
+            time.sleep(3)
+            try:
+                resp = client.models.generate_content(model=m, contents=prompt, config=config)
+                txt = (resp.text or "").strip()
+                if txt:
+                    succeeded_model = m
+                    return txt
+            except Exception as exc:
+                last_err = exc
+                log.warning("Gemini model %s retry failed: %s", m, str(exc)[:220])
         raise RuntimeError(f"All Gemini text models failed: {last_err}")
     finally:
         for dm in dead_models:
             if dm in models and len(models) > 1:
                 models.remove(dm)
+        if succeeded_model and succeeded_model in models:
+            models.remove(succeeded_model)
+            models.insert(0, succeeded_model)
 
 
 # ---------- 5. REAL-TIME TRENDING DISCOVERY (GOOGLE SEARCH GROUNDING) ----------
@@ -1078,7 +1094,7 @@ def parse_flow_cookies(raw: str) -> List[Dict[str, Any]]:
 
 
 def generate_flow_clips_playwright(
-    flow_requests: List[Tuple[int, str]], ffmpeg_exe: str
+    flow_requests: List[Tuple[int, str]], ffmpeg_exe: str, max_total_sec: float = 210.0
 ) -> Dict[int, Path]:
     """Rotate across FLOW_COOKIES_1/2/3 via Playwright to generate real Google Flow video clips."""
     accounts = [(i + 1, parse_flow_cookies(raw)) for i, raw in enumerate(FLOW_COOKIES_RAW) if raw]
@@ -1096,6 +1112,7 @@ def generate_flow_clips_playwright(
     results: Dict[int, Path] = {}
     bad_accounts: Set[int] = set()
     acc_cursor = 0
+    flow_start_time = time.time()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -1104,6 +1121,9 @@ def generate_flow_clips_playwright(
         )
         try:
             for scene_idx, prompt in flow_requests:
+                if time.time() - flow_start_time > max_total_sec:
+                    log.info("Flow time budget (%.0fs) reached; proceeding with skill visuals.", max_total_sec)
+                    break
                 if len(bad_accounts) >= len(accounts):
                     log.info("All Google Flow cookie accounts exhausted/unauthenticated; continuing with skill visuals.")
                     break
@@ -1115,6 +1135,8 @@ def generate_flow_clips_playwright(
 
                 generated = False
                 for _ in range(len(accounts)):
+                    if time.time() - flow_start_time > max_total_sec:
+                        break
                     acc_id, cookies = accounts[acc_cursor % len(accounts)]
                     acc_cursor += 1
                     if acc_id in bad_accounts:
@@ -1135,25 +1157,35 @@ def generate_flow_clips_playwright(
                                 captured_urls.append(resp.url)
 
                         page.on("response", _on_response)
-                        page.goto("https://labs.google/fx/tools/flow", wait_until="domcontentloaded", timeout=35000)
-                        page.wait_for_timeout(4500)
+                        page.goto("https://labs.google/fx/tools/flow", wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(4000)
 
-                        if "accounts.google.com" in page.url:
-                            log.warning("FLOW_COOKIES_%d redirected to login; marking account inactive.", acc_id)
+                        if "accounts.google.com" in page.url or "flow.google.com/about" in page.url:
+                            log.warning("FLOW_COOKIES_%d not signed in (url=%s); marking inactive.", acc_id, page.url)
                             bad_accounts.add(acc_id)
                             continue
 
                         for btn_txt in ("I agree", "Continue", "Got it", "Accept", "New project"):
                             try:
                                 loc = page.get_by_role("button", name=re.compile(btn_txt, re.I)).first
-                                if loc.is_visible(timeout=1500):
+                                if loc.is_visible(timeout=1200):
                                     loc.click()
                                     page.wait_for_timeout(1500)
                             except Exception:
                                 pass
 
+                        for mode_txt in ("Video", "Text to Video", "Create video"):
+                            try:
+                                mloc = page.locator(f"button:has-text('{mode_txt}'), [role='tab']:has-text('{mode_txt}')").first
+                                if mloc.is_visible(timeout=800):
+                                    mloc.click()
+                                    page.wait_for_timeout(800)
+                                    break
+                            except Exception:
+                                pass
+
                         prompt_box = page.locator("textarea, div[contenteditable='true'], [role='textbox']").first
-                        if not prompt_box.is_visible(timeout=8000):
+                        if not prompt_box.is_visible(timeout=7000):
                             log.warning("FLOW_COOKIES_%d could not locate Flow prompt box (url=%s).", acc_id, page.url)
                             bad_accounts.add(acc_id)
                             continue
@@ -1162,14 +1194,21 @@ def generate_flow_clips_playwright(
                             page.eval_on_selector_all("video", "els => els.map(e => e.currentSrc || e.src).filter(Boolean)")
                         )
                         prompt_box.click()
-                        prompt_box.fill(prompt[:450])
+                        prompt_box.fill(prompt[:420])
                         page.wait_for_timeout(600)
 
                         submitted = False
-                        for sel in ("button[aria-label*='Generate' i]", "button[aria-label*='Create' i]", "button:has-text('Generate')", "button[type='submit']"):
+                        for sel in (
+                            "button[aria-label*='Generate' i]",
+                            "button[aria-label*='Create' i]",
+                            "button[aria-label*='Send' i]",
+                            "button:has-text('Generate')",
+                            "button:has-text('arrow_forward')",
+                            "button[type='submit']",
+                        ):
                             try:
                                 btn = page.locator(sel).first
-                                if btn.is_visible(timeout=1000) and btn.is_enabled():
+                                if btn.is_visible(timeout=900) and btn.is_enabled():
                                     btn.click()
                                     submitted = True
                                     break
@@ -1181,11 +1220,11 @@ def generate_flow_clips_playwright(
                         log.info("Submitted Flow clip request for scene %d via FLOW_COOKIES_%d...", scene_idx + 1, acc_id)
 
                         video_bytes: Optional[bytes] = None
-                        deadline = time.time() + 100
+                        deadline = min(time.time() + 90, flow_start_time + max_total_sec)
                         while time.time() < deadline:
                             page.wait_for_timeout(4000)
                             if captured_urls:
-                                r = context.request.get(captured_urls[-1], timeout=30000)
+                                r = context.request.get(captured_urls[-1], timeout=25000)
                                 if r.ok and len(r.body()) > 50000:
                                     video_bytes = r.body()
                                     break
@@ -1204,7 +1243,7 @@ def generate_flow_clips_playwright(
                                         video_bytes = bytes(arr)
                                         break
                                 elif src_u.startswith("http"):
-                                    r = context.request.get(src_u, timeout=30000)
+                                    r = context.request.get(src_u, timeout=25000)
                                     if r.ok and len(r.body()) > 50000:
                                         video_bytes = r.body()
                                         break
@@ -2191,7 +2230,11 @@ def main() -> None:
 
         client = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(api_version="v1beta"),
+            http_options=types.HttpOptions(api_version="v1beta", timeout=45_000),
+        )
+        tts_client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(api_version="v1beta", timeout=240_000),
         )
         text_models, tts_models, img_models = discover_gemini_models(client)
         used_entries = load_used_topics()
@@ -2219,7 +2262,7 @@ def main() -> None:
         )
 
         script = generate_bengali_script(client, text_models, meta, research_dossier, is_test)
-        raw_wav = synthesize_charon_voice(client, tts_models, script, ffmpeg_exe)
+        raw_wav = synthesize_charon_voice(tts_client, tts_models, script, ffmpeg_exe)
         _, timing = run_align_timing(raw_wav, script, skills["scripts"]["align_timing"], ffmpeg_exe, ffprobe_exe)
         duration = timing["duration"]
         mins, secs = divmod(int(duration), 60)
@@ -2244,7 +2287,9 @@ def main() -> None:
             if sc["visual_type"] in ("FLOW_CINEMATIC", "FULL_BLEED_CINEMATIC", "SILHOUETTE_DRAMA") and len(flow_candidates) < flow_target:
                 flow_candidates.append((idx, sc["flow_prompt"]))
 
-        flow_clips = generate_flow_clips_playwright(flow_candidates, ffmpeg_exe)
+        flow_clips = generate_flow_clips_playwright(
+            flow_candidates, ffmpeg_exe, max_total_sec=(210.0 if is_test else 600.0)
+        )
         tg.send(
             f"🎙️ Charon ভয়েসওভার সম্পন্ন ({mins}:{secs:02d}) | Flow ক্লিপ: {len(flow_clips)}টি।\n"
             f"🎞️ board_engine.py + vintage_engine.py + splice_kinetic.py রেন্ডার শুরু হয়েছে..."
